@@ -1,0 +1,53 @@
+version: '3.8'
+
+# GPU-accelerated compose file.
+#
+# Prerequisites on the Docker host:
+#   1. NVIDIA driver installed (nvidia-smi should work)
+#   2. nvidia-container-toolkit installed and configured
+#      (https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html)
+#   3. Docker daemon configured to use the NVIDIA runtime
+#
+# Usage:
+#   docker compose -f docker-compose.gpu.yml up --build
+#
+# Enable hardware_acceleration in config.yaml:
+#   hardware_acceleration:
+#     enabled: true
+#     type: "nvenc"
+#     device: "0"
+#     decode: false   # set true to also decode on GPU
+
+services:
+  growcast:
+    build:
+      context: .
+      dockerfile: Dockerfile.gpu
+    image: growcast:gpu
+    container_name: growcast-gpu
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./config.yaml:/etc/growcast/config.yaml:ro
+      - growcast_stats:/var/growcast
+      # Optional: override the bundled fonts with your own
+      # - ./fonts:/app/fonts:ro
+    environment:
+      GROWCAST_LOG_LEVEL: info
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu, video]
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  growcast_stats:
+    driver: local

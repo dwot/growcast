@@ -1,0 +1,223 @@
+version: "1.0"
+
+# Camera configurations
+cameras:
+  cam1:
+    id: cam1
+    name: "Grow Tent - Front"
+    rtsps_url: "rtsps://192.168.1.100:7441/stream/unicam/xxxxxx?enableSrtp"
+    username: "user"
+    password: "password"
+    enabled: true
+    width: 1920
+    height: 1080
+
+  cam2:
+    id: cam2
+    name: "Grow Tent - Side"
+    rtsps_url: "rtsps://192.168.1.101:7441/stream/unicam/xxxxxx?enableSrtp"
+    username: "user"
+    password: "password"
+    enabled: true
+    width: 1920
+    height: 1080
+
+  cam3:
+    id: cam3
+    name: "Grow Tent - Top"
+    rtsps_url: "rtsps://192.168.1.102:7441/stream/unicam/xxxxxx?enableSrtp"
+    username: "user"
+    password: "password"
+    enabled: true
+    width: 1920
+    height: 1080
+
+# Scene definitions
+scenes:
+  single_cam1:
+    id: single_cam1
+    name: "Single - Front"
+    cameras:
+      - cam1
+    layout: "single"
+
+  single_cam2:
+    id: single_cam2
+    name: "Single - Side"
+    cameras:
+      - cam2
+    layout: "single"
+
+  single_cam3:
+    id: single_cam3
+    name: "Single - Top"
+    cameras:
+      - cam3
+    layout: "single"
+
+  dual_view:
+    id: dual_view
+    name: "Dual View"
+    cameras:
+      - cam1
+      - cam2
+    layout: "pip"
+
+  quad_view:
+    id: quad_view
+    name: "Quad View"
+    cameras:
+      - cam1
+      - cam2
+      - cam3
+    layout: "grid"
+
+# Output stream destinations (URL + key only; encoder settings live in "encoding:" below)
+outputs:
+  twitch:
+    id: twitch
+    name: "Twitch"
+    type: "rtmps"
+    url: "rtmps://live-iad.twitch.tv:443/app"
+    key: "your-twitch-stream-key"
+    enabled: true
+
+  streamplace:
+    id: streamplace
+    name: "Streamplace"
+    type: "rtmps"
+    url: "rtmps://stream.place:1935/live"
+    key: "your-streamplace-stream-key"  # Get from https://stream.place Live Dashboard
+    enabled: false
+
+  owncast:
+    id: owncast
+    name: "Owncast"
+    type: "rtmp"
+    url: "rtmp://192.168.1.50:1935/live"
+    key: "your-owncast-key"
+    enabled: false
+
+# Encoding parameters — applied once by FFmpeg and shared across all outputs via the
+# tee muxer. Because there is a single encode pass, these cannot vary per-destination.
+# When streaming to Streamplace alongside other services, set the strictest requirements
+# here so all destinations receive a compatible stream.
+encoding:
+  bitrate: "5000k"
+  preset: "veryfast"        # x264: ultrafast…veryslow  |  NVENC: p1 (fast) … p7 (quality)
+  keyframe_seconds: 1       # Streamplace requires keyframes ≤7s apart (1s recommended)
+  x264_params: "bframes=0"  # Required by Streamplace; harmless for Twitch/Owncast; ignored when NVENC is active
+
+# Hardware acceleration (optional — requires NVIDIA GPU + NVENC-capable FFmpeg)
+# Offloads H.264 encoding (and optionally decoding) to the GPU.
+#
+# encode path (always on when enabled: true):
+#   Uses h264_nvenc encoder with yuv420p CPU frames (no hwupload_cuda; encoder handles
+#   CPU→GPU upload internally). The encoding.preset is mapped to NVENC performance
+#   presets (p1–p7). A value of "veryfast" becomes "p2"; "medium"/"fast" become "p4", etc.
+#
+# decode path (enabled only when decode: true):
+#   Uses h264_cuvid to decode each RTSP camera stream on the GPU, then downloads
+#   frames back to system memory before the software filter graph runs.
+#   Requires FFmpeg built with --enable-cuvid and the CUDA runtime on the host.
+#
+# Docker: use the GPU-enabled image (docker-compose.gpu.yml / Dockerfile.gpu).
+# Bare-metal: ensure the host NVIDIA driver exposes /dev/nvidia* devices.
+hardware_acceleration:
+  enabled: false
+  type: "nvenc"   # Only "nvenc" is supported
+  device: "0"     # GPU device index (0 = first GPU)
+  decode: false   # Also decode camera streams on GPU (h264_cuvid)
+
+# Overlay settings (optional).
+# Set enabled: true and configure stats_api_url OR stats_file_path to activate.
+overlay:
+  enabled: false
+  position: "top-left"  # top-left | top-right | bottom-left | bottom-right
+  font_size: 26
+  font_color: "white"
+  shadow_color: "black"
+  font_file: "./fonts/Anton-Regular.ttf"  # Bundled font; override by mounting your own at this path
+
+  # --- Isley API mode (recommended) ---
+  # When stats_api_url is set it takes priority over stats_file_path.
+  # The API key is sent as an X-API-KEY header.
+  stats_api_url: "https://your-isley-host/api/overlay"
+  stats_api_interval: 15s
+  stats_api_key: "your_api_key_here"
+
+  # Sensor IDs from the Isley /api/overlay response to show in the corner overlay.
+  # Find the right IDs by inspecting the "sensors" object in the API response.
+  temp_sensor_id: 1      # sensor ID for temperature
+  humidity_sensor_id: 2  # sensor ID for relative humidity
+  vpd_sensor_id: 3       # sensor ID for VPD
+
+  # Plant ticker — scrolls "Plant Name  -  Breeder  -  Day N" along the bottom.
+  plant_ticker_enabled: true
+  plant_ticker_interval: 10s  # seconds each plant is displayed before rotating
+  # Device name/IP of the moisture sensor hub in the Isley API linked_sensors.
+  # When set, appends "  |  Soil: 35% -" to each plant's ticker line.
+  # Leave empty to disable moisture display.
+  moisture_sensor_source: ""  # e.g. "192.168.1.21"
+
+  # Azuracast now-playing overlay — polls the station NowPlaying API and displays
+  # the current artist and track title as a stacked two-line overlay.
+  # API endpoint format: https://<host>/api/nowplaying/<station_slug>
+  now_playing_enabled: false
+  now_playing_api_url: "https://radio.example.com/api/nowplaying/station_slug"
+  now_playing_api_key: ""           # Azuracast API key — required when station is_public: false
+                                    # Generate at: https://<your-azuracast>/api_keys (My Account → API Keys)
+  now_playing_interval: 15s         # how often to poll for track changes
+  now_playing_position: "bottom-left"  # corner: top-left/top-right/bottom-left/bottom-right
+
+  # --- Legacy file mode ---
+  # Used when stats_api_url is not set.  Write any text here and it will appear
+  # in the corner overlay; the file is re-read on refresh_interval.
+  # stats_file_path: "/var/growcast/stats.txt"
+  # refresh_interval: 5s
+
+# Audio source configuration (e.g., Azuracast radio stream)
+audio_source:
+  enabled: false
+  url: "http://your-azuracast-server:8000/radio.mp3"  # Replace with your Azuracast stream URL
+  format: ""                    # Leave empty for auto-detect, or specify: mp3, aac, etc.
+  volume: 1.0                   # Volume multiplier (1.0 = 100%, 0.5 = 50%, 2.0 = 200%)
+  sample_rate: 44100            # Target sample rate
+  channels: 2                   # Stereo
+  reconnect: true               # Auto-reconnect on connection loss
+  reconnect_delay: 2            # Seconds between reconnect attempts
+
+# Scene switching configuration
+scene_switch:
+  enabled: true
+  default_scene: "single_cam1"
+  scene_order:
+    - single_cam1
+    - single_cam2
+    - single_cam3
+    - dual_view
+  interval: 5m
+  rtsp_connection_timeout: 5s           # RTSP camera connection timeout
+
+# Health check settings
+health_check:
+  enabled: true
+  interval: 30s
+  connection_timeout: 10s
+  max_retries: 3
+
+# API configuration
+api:
+  enabled: true
+  # Docker: 0.0.0.0 is correct — external access is controlled by docker-compose ports mapping.
+  # Bare-metal: change to "localhost" to restrict the API to loopback only.
+  host: "0.0.0.0"
+  port: 8080
+  # api_key: ""   # Optional. If set, all endpoints (except /health) require X-API-Key header.
+
+# Logging
+log_level: "info"
+
+# FFmpeg paths (use defaults if not specified)
+ffmpeg_path: "ffmpeg"
+ffprobe_path: "ffprobe"

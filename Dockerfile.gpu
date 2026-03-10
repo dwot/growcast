@@ -1,0 +1,171 @@
+# GPU-accelerated build of growcast.
+#
+# Three-stage build:
+#   1. builder       — compiles the growcast Go binary
+#   2. ffmpeg-builder — compiles FFmpeg 7.1 from source with NVENC + zmq
+#   3. runtime       — CUDA 12.3.2 runtime image with both binaries copied in
+#
+# FFmpeg is compiled from source because:
+#   - Ubuntu 22.04 apt ships FFmpeg 4.4 which has a SIGBUS crash bug in the
+#     zmq+streamselect+hwupload_cuda filter chain used for ZMQ scene switching.
+#   - Pre-built binary repos (BtbN) only keep master builds under a stable URL;
+#     release branch tarballs are in dated archives with no stable URL.
+#   - Compiling against nv-codec-headers n12.1.14.0 targets NVENC API 12.1,
+#     which is what driver 535 / Quadro P2000 supports.  The API 13.0 requirement
+#     (driver 570+) was only added to FFmpeg master after the 7.1 branch.
+#   - FFmpeg n6.1.1 has a configure bug: CONFIG_DRAWTEXT_FILTER is set in config.mak
+#     but not config.h, causing drawtext to be silently excluded from the binary.
+#     n7.1 resolves this and remains compatible with NVENC API 12.x.
+#
+# Build:
+#   docker build -f Dockerfile.gpu -t growcast:gpu .
+#
+# Run (requires nvidia-container-toolkit on the host):
+#   docker compose -f docker-compose.gpu.yml up
+
+# ── Stage 1: Go build ────────────────────────────────────────────────────────
+FROM golang:1.24-bookworm AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+
+RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo \
+    -ldflags="-w -s" \
+    -o /app/growcast ./cmd/growcast/main.go
+
+# ── Stage 2: FFmpeg build ─────────────────────────────────────────────────────
+# Uses the devel image for CUDA headers required by the NVENC configure step.
+# The resulting binaries are copied into the smaller runtime image below.
+FROM nvidia/cuda:12.3.2-devel-ubuntu22.04 AS ffmpeg-builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        git \
+        pkg-config \
+        yasm \
+        nasm \
+        libzmq3-dev \
+        zlib1g-dev \
+        libfreetype-dev \
+        libharfbuzz-dev \
+        libgnutls28-dev \
+        libx264-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# nv-codec-headers n12.1.14.0 → NVENC API 12.1 (driver 535 / Quadro P2000).
+RUN git clone --depth 1 --branch n12.1.14.0 \
+        https://github.com/FFmpeg/nv-codec-headers.git /tmp/nv-codec-headers && \
+    cd /tmp/nv-codec-headers && make install && \
+    rm -rf /tmp/nv-codec-headers
+
+# FFmpeg 7.1 — fixes the SIGBUS crash present in 4.4; targets NVENC API 12.x.
+# n6.1.1 has a configure bug where CONFIG_DRAWTEXT_FILTER is written to config.mak
+# but NOT config.h (causing the filter to be excluded from the binary at link time).
+# n7.1 does not have this issue and still targets NVENC API 12.x (no API 13 requirement).
+RUN git clone --depth 1 --branch n7.1 \
+        https://github.com/FFmpeg/FFmpeg.git /tmp/ffmpeg
+
+# Configure in its own step so its output is visible on failure.
+# PKG_CONFIG_PATH is set explicitly because the CUDA devel image may not
+# include the standard Ubuntu pkgconfig search paths by default.
+RUN cd /tmp/ffmpeg && \
+    PKG_CONFIG_PATH="/usr/lib/x86_64-linux-gnu/pkgconfig:/usr/share/pkgconfig" \
+    ./configure \
+        --prefix=/opt/ffmpeg \
+        --disable-debug \
+        --disable-doc \
+        --disable-ffplay \
+        --enable-gpl \
+        --enable-gnutls \
+        --enable-ffnvcodec \
+        --enable-libzmq \
+        --enable-libfreetype \
+        --enable-libharfbuzz \
+        --enable-libx264 \
+        --extra-cflags="-I/usr/local/cuda/include" \
+        --extra-ldflags="-L/usr/local/cuda/lib64"
+
+# Verify configure enabled drawtext via config.mak.
+# Note: in FFmpeg 6+, filter-level macros (CONFIG_*_FILTER) live in
+# config_components.h, NOT config.h — checking config.h for these is a false negative.
+RUN grep "^CONFIG_DRAWTEXT_FILTER=yes" /tmp/ffmpeg/ffbuild/config.mak || \
+    { echo "=== DRAWTEXT not enabled in config.mak (! prefix = disabled) ==="; \
+      grep -iE "DRAWTEXT" /tmp/ffmpeg/ffbuild/config.mak || true; \
+      exit 1; }
+RUN if [ -f /tmp/ffmpeg/config_components.h ]; then \
+      header=/tmp/ffmpeg/config_components.h; \
+    else \
+      header=/tmp/ffmpeg/config.h; \
+    fi && \
+    grep "CONFIG_DRAWTEXT_FILTER 1" "$header" || \
+    { echo "=== ALL DRAWTEXT lines in $header ==="; \
+      grep -iE "DRAWTEXT" "$header" || true; \
+      echo "=== FREETYPE/AVFORMAT/AVCODEC in config.h ==="; \
+      grep -iE "LIBFREETYPE|CONFIG_AVFORMAT|CONFIG_AVCODEC" /tmp/ffmpeg/config.h | head -10 || true; \
+      echo "=== ALL DRAWTEXT lines in config.mak ==="; \
+      grep -iE "DRAWTEXT" /tmp/ffmpeg/ffbuild/config.mak || true; \
+      echo "=== config.log drawtext section ==="; \
+      grep -i "drawtext" /tmp/ffmpeg/ffbuild/config.log 2>/dev/null | head -30 || echo "no config.log"; \
+      exit 1; }
+
+RUN cd /tmp/ffmpeg && make -j$(nproc) && make install && rm -rf /tmp/ffmpeg
+
+# Final sanity check — print full filter list on failure so we can see exactly
+# what is and isn't compiled in.
+RUN /opt/ffmpeg/bin/ffmpeg -version 2>&1 | head -3
+RUN /opt/ffmpeg/bin/ffmpeg -filters 2>&1 | grep -qE "^[[:space:]].*drawtext" || \
+    { echo "=== ALL COMPILED FILTERS ==="; \
+      /opt/ffmpeg/bin/ffmpeg -filters 2>&1; \
+      echo "=== BINARY STRING CHECK ==="; \
+      grep -c drawtext /opt/ffmpeg/bin/ffmpeg && echo "string found in binary" || echo "string NOT found in binary"; \
+      exit 1; }
+RUN /opt/ffmpeg/bin/ffmpeg -filters 2>&1 | grep -q zmq || \
+    { echo "ERROR: zmq filter missing from FFmpeg build"; exit 1; }
+
+# ── Stage 3: Runtime ──────────────────────────────────────────────────────────
+FROM nvidia/cuda:12.3.2-runtime-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        libzmq5 \
+        libfreetype6 \
+        libharfbuzz0b \
+        libgnutls30 \
+        libx264-163 \
+        ca-certificates \
+        wget && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY --from=ffmpeg-builder /opt/ffmpeg/bin/ffmpeg  /usr/local/bin/ffmpeg
+COPY --from=ffmpeg-builder /opt/ffmpeg/bin/ffprobe /usr/local/bin/ffprobe
+
+# Create non-root user
+RUN groupadd -g 1001 growcast && \
+    useradd -u 1001 -g growcast -s /bin/sh -M growcast
+
+WORKDIR /app
+
+COPY --from=builder /app/growcast .
+COPY fonts/ ./fonts/
+
+RUN mkdir -p /etc/growcast /var/growcast && \
+    chown -R growcast:growcast /etc/growcast /var/growcast
+
+USER growcast
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
+    CMD wget --no-verbose --tries=1 -O /dev/null http://localhost:8080/health || exit 1
+
+EXPOSE 8080
+
+ENV GROWCAST_LOG_LEVEL=info
+
+VOLUME ["/etc/growcast", "/var/growcast"]
+
+CMD ["./growcast", "-config", "/etc/growcast/config.yaml"]
